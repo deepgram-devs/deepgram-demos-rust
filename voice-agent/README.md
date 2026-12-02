@@ -193,6 +193,12 @@ ffplay -f mulaw -ar 24000 -ac 1 microphone.mulaw
 
 ```bash
 
+# Use OpenAI with your own API key
+cargo run -- --think-type open_ai \
+             --think-model gpt-4o \
+             --think-endpoint https://api.openai.com/v1/chat/completions \
+             --think-header "Authorization=Bearer $OPENAI_API_KEY"
+
 # Use Claude via a custom endpoint
 cargo run -- --think-type anthropic \
              --think-model claude-3-5-haiku-20241022 \
@@ -216,6 +222,39 @@ cargo run -- \
 # AWS credentials are intentionally not allowed in `config create` reusable
 # configurations because those values are visible to project members. Use an
 # inline launch for Bedrock credentials.
+```
+
+> **Reasoning models + `--enable-sample-functions`:** OpenAI reasoning models
+> (e.g. `gpt-6-luna`) reject function/tool calls on `/v1/chat/completions`
+> unless `reasoning_effort` is unset or `"none"` — neither of which this CLI
+> (or the Deepgram Voice Agent backend) currently exposes a flag for. If you
+> see `Function tools with reasoning_effort are not supported for <model> in
+> /v1/chat/completions`, either drop `--enable-sample-functions` and use the
+> reasoning model for plain conversation, or keep function calling and switch
+> `--think-model` to a non-reasoning model (e.g. `gpt-4o`, `gpt-4.1`,
+> `gpt-4o-mini`).
+
+#### PowerShell with an OpenAI reasoning model and sample tool calls
+
+```powershell
+$env:OPENAI_API_KEY = "YOUR_OPENAI_API_KEY"
+
+# Reasoning model, no tool calls (works)
+cargo run -- `
+  --think-type open_ai `
+  --think-model gpt-6-luna `
+  --think-endpoint https://api.openai.com/v1/chat/completions `
+  --think-header "Authorization=Bearer $env:OPENAI_API_KEY" `
+  --verbose
+
+# Tool calls enabled: use a non-reasoning model instead
+cargo run -- `
+  --think-type open_ai `
+  --think-model gpt-4o `
+  --think-endpoint https://api.openai.com/v1/chat/completions `
+  --think-header "Authorization=Bearer $env:OPENAI_API_KEY" `
+  --enable-sample-functions `
+  --verbose
 ```
 
 #### PowerShell with the Gemini think provider
