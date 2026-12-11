@@ -1,16 +1,21 @@
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, SampleFormat, Stream, StreamConfig};
+#[cfg(not(feature = "aec"))]
+use cpal::traits::StreamTrait;
+use cpal::traits::{DeviceTrait, HostTrait};
+#[cfg(not(feature = "aec"))]
+use cpal::Stream;
+use cpal::{Device, SampleFormat, StreamConfig};
 use futures_util::{SinkExt, StreamExt};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
+#[cfg(not(feature = "aec"))]
 use rodio::{OutputStream, Sink, Source};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,7 +25,13 @@ use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
 
+#[cfg(feature = "aec")]
+mod aec;
+#[cfg(feature = "aec")]
+mod audio_aec;
+mod cli_keyboard;
 mod config;
+mod json_logging;
 mod tui;
 
 const DEFAULT_SYSTEM_PROMPT: &str =
@@ -258,9 +269,18 @@ struct LaunchOptions {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     audio_sample_rate: Option<u32>,
 
+    /// Initial playback-to-microphone delay estimate for the AEC feature (0–500 ms)
+    #[cfg(feature = "aec")]
+    #[arg(long, env = "AEC_DELAY_MS", value_parser = clap::value_parser!(u16).range(0..=500))]
+    aec_delay_ms: Option<u16>,
+
     /// Save the encoded microphone stream to a raw local file
     #[arg(long, value_name = "PATH")]
     save_audio: Option<PathBuf>,
+
+    /// Append sent and received Voice Agent JSON messages to a file
+    #[arg(long, value_name = "PATH")]
+    json_log: Option<PathBuf>,
 
     /// Eleven Labs voice ID (used in the endpoint URL)
     #[arg(long)]
@@ -306,6 +326,42 @@ struct LaunchOptions {
     #[arg(long, env = "AWS_SESSION_TOKEN")]
     think_aws_session_token: Option<String>,
 
+    /// Enable Deepgram Think Live orchestration alongside the reasoning LLM
+    #[arg(long)]
+    think_live: bool,
+
+    /// Probability of Think Live backchannel responses, from 0 through 1
+    #[arg(long)]
+    think_live_backchannel_sensitivity: Option<f32>,
+
+    /// Maximum presence-check prompts after user silence (0 disables checks)
+    #[arg(long, value_parser = clap::value_parser!(u32))]
+    think_live_presence_check_max_count: Option<u32>,
+
+    /// Milliseconds between presence-check prompts (1–60000)
+    #[arg(long, value_parser = clap::value_parser!(u32))]
+    think_live_presence_check_interval_ms: Option<u32>,
+
+    /// Maximum frustration events before the escalated flag is set (0 disables events)
+    #[arg(long, value_parser = clap::value_parser!(u32))]
+    think_live_frustration_max_count: Option<u32>,
+
+    /// Think Live terms it must not say (repeatable or comma-separated)
+    #[arg(long = "think-live-restricted-term", value_delimiter = ',')]
+    think_live_restricted_terms: Vec<String>,
+
+    /// Enable a model-generated initial filler for the sample client functions
+    #[arg(long)]
+    function_initial_agent_filler: bool,
+
+    /// Maximum additional model-generated fillers for sample functions
+    #[arg(long, value_parser = clap::value_parser!(u32))]
+    function_agent_filler_max_count: Option<u32>,
+
+    /// Silence in milliseconds between additional sample-function fillers (1000–60000)
+    #[arg(long, value_parser = clap::value_parser!(u32))]
+    function_agent_filler_interval_ms: Option<u32>,
+
     /// Agent system prompt / instructions
     #[arg(long)]
     prompt: Option<String>,
@@ -314,12 +370,12 @@ struct LaunchOptions {
     #[arg(long)]
     verbose: bool,
 
-    /// Disable microphone muting during agent audio playback
+    /// Mute microphone capture during agent audio playback
     #[arg(long)]
-    no_mic_mute: bool,
+    mic_mute: bool,
 
-    /// Register a set of sample client-side functions (get_current_time, roll_dice,
-    /// get_weather) so the agent can call tools mid-conversation
+    /// Register sample client-side functions (get_current_time, roll_dice, get_weather,
+    /// wait_a_few_seconds) so the agent can call tools mid-conversation
     #[arg(long)]
     enable_sample_functions: bool,
 }
@@ -363,6 +419,8 @@ struct AudioOutputConfig {
 struct AgentSettings {
     listen: ListenConfig,
     think: ThinkConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think_live: Option<ThinkLiveConfig>,
     speak: SpeakConfig,
 }
 
@@ -382,6 +440,28 @@ struct ThinkConfig {
     endpoint: Option<ThinkEndpointConfig>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ThinkLiveConfig {
+    provider: ThinkLiveProviderConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ThinkLiveProviderConfig {
+    #[serde(rename = "type")]
+    provider_type: String,
+    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_backchannel_sensitivity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_check_max_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_check_interval_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frustration_max_count: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    restricted_terms: Vec<String>,
+}
+
 /// A client-side function/tool definition sent in `agent.think.functions`.
 ///
 /// Omitting `endpoint` (as this demo always does) marks the function as
@@ -393,11 +473,22 @@ struct FunctionDefinition {
     name: String,
     description: String,
     parameters: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_agent_filler: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_filler_max_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_filler_interval_ms: Option<u32>,
 }
 
 /// Sample client-side function definitions used to demonstrate and test
-/// tool-calling. Enabled with `--enable-sample-functions`.
-fn sample_functions() -> Vec<FunctionDefinition> {
+/// tool-calling. Enabled with `--enable-sample-functions`; the wait function
+/// leaves time for Think Live filler to arrive.
+fn sample_functions(
+    initial_agent_filler: bool,
+    agent_filler_max_count: Option<u32>,
+    agent_filler_interval_ms: Option<u32>,
+) -> Vec<FunctionDefinition> {
     vec![
         FunctionDefinition {
             name: "get_current_time".to_string(),
@@ -406,6 +497,9 @@ fn sample_functions() -> Vec<FunctionDefinition> {
                 "type": "object",
                 "properties": {},
             }),
+            initial_agent_filler: initial_agent_filler.then_some(true),
+            agent_filler_max_count,
+            agent_filler_interval_ms,
         },
         FunctionDefinition {
             name: "roll_dice".to_string(),
@@ -421,6 +515,9 @@ fn sample_functions() -> Vec<FunctionDefinition> {
                 },
                 "required": []
             }),
+            initial_agent_filler: initial_agent_filler.then_some(true),
+            agent_filler_max_count,
+            agent_filler_interval_ms,
         },
         FunctionDefinition {
             name: "get_weather".to_string(),
@@ -435,6 +532,20 @@ fn sample_functions() -> Vec<FunctionDefinition> {
                 },
                 "required": ["location"]
             }),
+            initial_agent_filler: initial_agent_filler.then_some(true),
+            agent_filler_max_count,
+            agent_filler_interval_ms,
+        },
+        FunctionDefinition {
+            name: "wait_a_few_seconds".to_string(),
+            description: "Wait for three seconds so you can hear Think Live filler".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+            }),
+            initial_agent_filler: initial_agent_filler.then_some(true),
+            agent_filler_max_count,
+            agent_filler_interval_ms,
         },
     ]
 }
@@ -445,7 +556,8 @@ fn sample_functions() -> Vec<FunctionDefinition> {
 /// trip, not real integrations: `get_weather` always returns mock data,
 /// `roll_dice` uses the system clock as a source of pseudo-randomness (this
 /// crate has no `rand` dependency), and `get_current_time` has no timezone
-/// support.
+/// support. `wait_a_few_seconds` is handled asynchronously in the response
+/// loop so it does not block incoming server messages.
 fn execute_sample_function(name: &str, arguments_json: &str) -> String {
     let arguments: serde_json::Value =
         serde_json::from_str(arguments_json).unwrap_or(serde_json::Value::Null);
@@ -582,6 +694,29 @@ struct AudioCapture {
     sample_format: SampleFormat,
 }
 
+struct CaptureThreadGuard {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CaptureThreadGuard {
+    fn new(stop: Arc<AtomicBool>, join: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for CaptureThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 impl AudioCapture {
     fn new(sample_rate: Option<u32>) -> Result<Self, Box<dyn std::error::Error>> {
         let host = cpal::default_host();
@@ -635,6 +770,7 @@ impl AudioCapture {
         })
     }
 
+    #[cfg(not(feature = "aec"))]
     fn start_capture(
         &self,
         tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -655,6 +791,7 @@ impl AudioCapture {
         Ok(stream)
     }
 
+    #[cfg(not(feature = "aec"))]
     fn build_stream<T>(
         &self,
         config: StreamConfig,
@@ -689,6 +826,7 @@ impl AudioCapture {
     }
 }
 
+#[cfg(not(feature = "aec"))]
 fn encoded_sample_width(encoding: &str) -> usize {
     match encoding {
         "linear16" => 2,
@@ -698,6 +836,7 @@ fn encoded_sample_width(encoding: &str) -> usize {
     }
 }
 
+#[cfg(not(feature = "aec"))]
 fn encode_audio_samples<T>(samples: &[T], encoding: &str) -> Vec<u8>
 where
     T: cpal::Sample,
@@ -721,6 +860,7 @@ where
     buf
 }
 
+#[cfg(not(feature = "aec"))]
 fn encode_mulaw(sample: f32) -> u8 {
     const BIAS: i32 = 0x84;
     const CLIP: i32 = 32635;
@@ -743,6 +883,7 @@ fn encode_mulaw(sample: f32) -> u8 {
     (!(sign | ((exponent as i32) << 4) | mantissa)) as u8
 }
 
+#[cfg(not(feature = "aec"))]
 fn encode_alaw(sample: f32) -> u8 {
     let sample = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
     let sign = if sample < 0 { 0x80 } else { 0 };
@@ -756,6 +897,44 @@ fn encode_alaw(sample: f32) -> u8 {
     }
 }
 
+enum PlaybackCommand {
+    Audio { generation: u64, data: Vec<u8> },
+    Clear { generation: u64 },
+}
+
+#[derive(Clone)]
+struct PlaybackControl {
+    tx: std_mpsc::Sender<PlaybackCommand>,
+    generation: Arc<AtomicU64>,
+}
+
+impl PlaybackControl {
+    fn channel() -> (Self, std_mpsc::Receiver<PlaybackCommand>) {
+        let (tx, rx) = std_mpsc::channel();
+        (
+            Self {
+                tx,
+                generation: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    fn play_audio(&self, data: Vec<u8>) -> Result<(), std_mpsc::SendError<PlaybackCommand>> {
+        let generation = self.generation.load(Ordering::Acquire);
+        self.tx.send(PlaybackCommand::Audio { generation, data })
+    }
+
+    fn clear(&self) {
+        let generation = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let _ = self.tx.send(PlaybackCommand::Clear { generation });
+    }
+}
+
+#[cfg(not(feature = "aec"))]
 struct AudioPlayer {
     _stream_handle: OutputStream,
     sink: Arc<Sink>,
@@ -763,6 +942,10 @@ struct AudioPlayer {
     mute_on_playback: bool,
 }
 
+#[cfg(feature = "aec")]
+type AudioPlayer = audio_aec::AudioPlayer;
+
+#[cfg(not(feature = "aec"))]
 impl AudioPlayer {
     fn new(
         mic_enabled: Arc<AtomicBool>,
@@ -827,6 +1010,10 @@ impl AudioPlayer {
         })
     }
 
+    fn clear(&self) {
+        self.sink.clear();
+    }
+
     fn play_audio(&self, audio_data: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
         debug!(
             "🔊 Received audio data for playback: {} bytes",
@@ -856,12 +1043,14 @@ impl AudioPlayer {
 }
 
 // Custom PCM source for rodio
+#[cfg(not(feature = "aec"))]
 struct PCMSource {
     samples: std::vec::IntoIter<f32>,
     sample_rate: u32,
     channels: u16,
 }
 
+#[cfg(not(feature = "aec"))]
 impl PCMSource {
     fn new(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Self {
         Self {
@@ -872,6 +1061,7 @@ impl PCMSource {
     }
 }
 
+#[cfg(not(feature = "aec"))]
 impl Iterator for PCMSource {
     type Item = f32;
 
@@ -880,6 +1070,7 @@ impl Iterator for PCMSource {
     }
 }
 
+#[cfg(not(feature = "aec"))]
 impl Source for PCMSource {
     fn current_span_len(&self) -> Option<usize> {
         None
@@ -1027,6 +1218,10 @@ fn create_agent_config(
     think_aws_session_token: Option<&str>,
     prompt: Option<&str>,
     enable_sample_functions: bool,
+    think_live: Option<ThinkLiveConfig>,
+    function_initial_agent_filler: bool,
+    function_agent_filler_max_count: Option<u32>,
+    function_agent_filler_interval_ms: Option<u32>,
 ) -> VoiceAgentConfig {
     // Parse think headers from "key=value" format
     let mut headers = std::collections::HashMap::new();
@@ -1159,12 +1354,17 @@ fn create_agent_config(
                 },
                 prompt: Some(prompt.unwrap_or(DEFAULT_SYSTEM_PROMPT).to_string()),
                 functions: if enable_sample_functions {
-                    sample_functions()
+                    sample_functions(
+                        function_initial_agent_filler,
+                        function_agent_filler_max_count,
+                        function_agent_filler_interval_ms,
+                    )
                 } else {
                     Vec::new()
                 },
                 endpoint: endpoint_config,
             },
+            think_live,
             speak: speak_config,
         }),
     }
@@ -1209,7 +1409,94 @@ fn config_from_options(
         options.think_aws_session_token.as_deref(),
         options.prompt.as_deref(),
         options.enable_sample_functions,
+        think_live_config(options),
+        options.function_initial_agent_filler,
+        options.function_agent_filler_max_count,
+        options.function_agent_filler_interval_ms,
     )
+}
+
+fn think_live_config(options: &LaunchOptions) -> Option<ThinkLiveConfig> {
+    options.think_live.then(|| ThinkLiveConfig {
+        provider: ThinkLiveProviderConfig {
+            provider_type: "deepgram".to_string(),
+            version: "v1".to_string(),
+            agent_backchannel_sensitivity: options.think_live_backchannel_sensitivity,
+            presence_check_max_count: options.think_live_presence_check_max_count,
+            presence_check_interval_ms: options.think_live_presence_check_interval_ms,
+            frustration_max_count: options.think_live_frustration_max_count,
+            restricted_terms: cleaned_values(&options.think_live_restricted_terms),
+        },
+    })
+}
+
+fn think_live_provider_json(options: &LaunchOptions) -> Option<serde_json::Value> {
+    think_live_config(options).map(|config| serde_json::to_value(config.provider).unwrap())
+}
+
+fn validate_think_live_options(options: &LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let has_think_live_parameters = options.think_live_backchannel_sensitivity.is_some()
+        || options.think_live_presence_check_max_count.is_some()
+        || options.think_live_presence_check_interval_ms.is_some()
+        || options.think_live_frustration_max_count.is_some()
+        || !options.think_live_restricted_terms.is_empty();
+    if has_think_live_parameters && !options.think_live {
+        return Err("Think Live options require --think-live".into());
+    }
+    if let Some(sensitivity) = options.think_live_backchannel_sensitivity {
+        if !sensitivity.is_finite() || !(0.0..=1.0).contains(&sensitivity) {
+            return Err("--think-live-backchannel-sensitivity must be from 0 through 1".into());
+        }
+    }
+    if let Some(interval) = options.think_live_presence_check_interval_ms {
+        if !(1..=60_000).contains(&interval) {
+            return Err(
+                "--think-live-presence-check-interval-ms must be from 1 through 60000".into(),
+            );
+        }
+    }
+    let has_function_filler = options.function_initial_agent_filler
+        || options.function_agent_filler_max_count.is_some()
+        || options.function_agent_filler_interval_ms.is_some();
+    if has_function_filler && !options.enable_sample_functions {
+        return Err("Sample-function filler options require --enable-sample-functions".into());
+    }
+    if has_function_filler && !options.think_live {
+        return Err("Sample-function filler options require --think-live".into());
+    }
+    if options.function_agent_filler_max_count.unwrap_or(0) > 0 {
+        if let Some(interval) = options.function_agent_filler_interval_ms {
+            if !(1_000..=60_000).contains(&interval) {
+                return Err("--function-agent-filler-interval-ms must be from 1000 through 60000 when additional filler is enabled".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn voice_agent_input_sample_rate(device_sample_rate: u32) -> u32 {
+    #[cfg(feature = "aec")]
+    {
+        let _ = device_sample_rate;
+        aec::VOICE_AGENT_SAMPLE_RATE
+    }
+    #[cfg(not(feature = "aec"))]
+    {
+        device_sample_rate
+    }
+}
+
+#[cfg(feature = "aec")]
+fn validate_aec_options(options: &LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
+    if options.audio_encoding != "linear16" {
+        return Err("AEC builds require --audio-encoding linear16".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "aec"))]
+fn validate_aec_options(_options: &LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
 }
 
 fn validate_think_options(options: &LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
@@ -1526,17 +1813,152 @@ fn redact_voice_agent_json(mut value: serde_json::Value) -> serde_json::Value {
         .and_then(|endpoint| endpoint.get_mut("headers"))
         .and_then(|headers| headers.as_object_mut())
     {
-        let api_key_headers: Vec<String> = headers
+        let sensitive_headers: Vec<String> = headers
             .keys()
-            .filter(|key| key.eq_ignore_ascii_case("x-goog-api-key"))
+            .filter(|key| {
+                let normalized = key.to_ascii_lowercase().replace('_', "-");
+                normalized == "authorization"
+                    || normalized == "proxy-authorization"
+                    || normalized.contains("api-key")
+                    || normalized.contains("token")
+                    || normalized.contains("secret")
+                    || normalized.contains("credential")
+            })
             .cloned()
             .collect();
-        for key in api_key_headers {
+        for key in sensitive_headers {
             headers.insert(key, serde_json::json!("<redacted>"));
         }
     }
 
     value
+}
+
+fn settings_json_for_diagnostics(settings_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(settings_json)
+        .map(redact_voice_agent_json)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or_else(|_| settings_json.to_string())
+}
+
+fn print_settings_json_for_validation_error(settings_json: &str) {
+    let pretty_json = settings_json_for_diagnostics(settings_json);
+    let use_color = io::stderr().is_terminal()
+        && env::var_os("NO_COLOR").is_none()
+        && env::var("TERM").as_deref() != Ok("dumb");
+    let pretty_json = if use_color {
+        colorize_json(&pretty_json)
+    } else {
+        pretty_json
+    };
+    let heading = if use_color {
+        "\x1b[1;36mVoice Agent Settings JSON (credential values redacted):\x1b[0m"
+    } else {
+        "Voice Agent Settings JSON (credential values redacted):"
+    };
+    let mut output = format!("\r\n{heading}\r\n");
+    for line in pretty_json.lines() {
+        output.push_str(line);
+        output.push_str("\r\n");
+    }
+
+    let mut stderr = io::stderr().lock();
+    if let Err(error) = stderr.write_all(output.as_bytes()) {
+        error!("Failed to print Voice Agent Settings JSON: {error}");
+    } else if let Err(error) = stderr.flush() {
+        error!("Failed to flush Voice Agent Settings JSON: {error}");
+    }
+}
+
+fn colorize_json(json: &str) -> String {
+    const RESET: &str = "\x1b[0m";
+    const KEY: &str = "\x1b[96m";
+    const STRING: &str = "\x1b[92m";
+    const NUMBER: &str = "\x1b[93m";
+    const LITERAL: &str = "\x1b[95m";
+    const PUNCTUATION: &str = "\x1b[90m";
+
+    let bytes = json.as_bytes();
+    let mut output = String::with_capacity(json.len() + json.len() / 3);
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                let start = index;
+                index += 1;
+                let mut escaped = false;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' if !escaped => escaped = true,
+                        b'"' if !escaped => {
+                            index += 1;
+                            break;
+                        }
+                        _ => escaped = false,
+                    }
+                    index += 1;
+                }
+
+                let next_non_whitespace = bytes[index..]
+                    .iter()
+                    .find(|byte| !byte.is_ascii_whitespace());
+                let color = if next_non_whitespace == Some(&b':') {
+                    KEY
+                } else {
+                    STRING
+                };
+                output.push_str(color);
+                output.push_str(&json[start..index]);
+                output.push_str(RESET);
+            }
+            b'0'..=b'9' | b'-' => {
+                let start = index;
+                while index < bytes.len()
+                    && matches!(bytes[index], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    index += 1;
+                }
+                output.push_str(NUMBER);
+                output.push_str(&json[start..index]);
+                output.push_str(RESET);
+            }
+            b't' if json[index..].starts_with("true") => {
+                output.push_str(LITERAL);
+                output.push_str("true");
+                output.push_str(RESET);
+                index += 4;
+            }
+            b'f' if json[index..].starts_with("false") => {
+                output.push_str(LITERAL);
+                output.push_str("false");
+                output.push_str(RESET);
+                index += 5;
+            }
+            b'n' if json[index..].starts_with("null") => {
+                output.push_str(LITERAL);
+                output.push_str("null");
+                output.push_str(RESET);
+                index += 4;
+            }
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                output.push_str(PUNCTUATION);
+                output.push(bytes[index] as char);
+                output.push_str(RESET);
+                index += 1;
+            }
+            _ => {
+                let character = json[index..]
+                    .chars()
+                    .next()
+                    .expect("index remains inside the JSON string");
+                output.push(character);
+                index += character.len_utf8();
+            }
+        }
+    }
+
+    output
 }
 
 async fn agent_variable_request(
@@ -1695,156 +2117,239 @@ async fn handle_voice_agent_responses(
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     >,
-    audio_tx: std_mpsc::Sender<Vec<u8>>,
+    playback: PlaybackControl,
     mic_enabled: Arc<AtomicBool>,
     mute_on_playback: bool,
     verbose: bool,
     function_response_tx: mpsc::UnboundedSender<String>,
+    json_logger: Option<Arc<tokio::sync::Mutex<json_logging::JsonPayloadLogger>>>,
+    settings_json: String,
 ) {
+    let mut settings_applied = false;
     while let Some(message) = ws_receiver.next().await {
         match message {
-            Ok(Message::Text(text)) => match serde_json::from_str::<VoiceAgentResponse>(&text) {
-                Ok(response) => {
-                    debug!("📨 Message Type: {}", response.message_type);
-
-                    match response.message_type.as_str() {
-                        "ConversationText" => {
-                            let role = response
-                                .data
-                                .get("role")
-                                .and_then(|r| r.as_str())
-                                .unwrap_or("");
-                            let content = response
-                                .data
-                                .get("content")
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("");
-                            match role {
-                                "user" => info!("👤 You: {}", content),
-                                "assistant" => info!("🤖 Agent: {}", content),
-                                _ => debug!("ConversationText ({}): {}", role, content),
-                            }
-                        }
-                        "AgentThinking" => {
-                            debug!("🤔 Agent is thinking...");
-                        }
-                        "AgentStartedSpeaking" => {
-                            debug!("🗣️ Agent is speaking...");
-                        }
-                        "UserStartedSpeaking" => {
-                            debug!("🎙️ User started speaking");
-                        }
-                        "AgentAudioDone" => {
-                            debug!("🔊 Agent audio done");
-                        }
-                        "Welcome" => {
-                            let request_id = response
-                                .data
-                                .get("request_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            debug!("👋 Connected: request_id={}", request_id);
-                            if verbose {
-                                info!("Request ID: {}", request_id);
-                            }
-                        }
-                        "SettingsApplied" => {
-                            debug!("✅ Settings applied");
-                        }
-                        "Error" => {
-                            let desc = response
-                                .data
-                                .get("description")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown");
-                            let code = response
-                                .data
-                                .get("code")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            error!("❌ Agent error [{}]: {}", code, desc);
-                        }
-                        "Warning" => {
-                            let desc = response
-                                .data
-                                .get("description")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown");
-                            let code = response
-                                .data
-                                .get("code")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            log::warn!("⚠️ Agent warning [{}]: {}", code, desc);
-                        }
-                        "FunctionCallRequest" => {
-                            let functions = response
-                                .data
-                                .get("functions")
-                                .and_then(|f| f.as_array())
-                                .cloned()
-                                .unwrap_or_default();
-
-                            for function in functions {
-                                let id = function
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let name = function
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let arguments = function
-                                    .get("arguments")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("{}");
-                                let client_side = function
-                                    .get("client_side")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-
-                                if !client_side {
-                                    debug!("Ignoring server-side function call request: {}", name);
-                                    continue;
-                                }
-
-                                info!("🔧 Function call: {}({})", name, arguments);
-                                let content = execute_sample_function(&name, arguments);
-
-                                let function_response = serde_json::json!({
-                                    "type": "FunctionCallResponse",
-                                    "id": id,
-                                    "name": name,
-                                    "content": content,
-                                });
-                                match serde_json::to_string(&function_response) {
-                                    Ok(text) => {
-                                        if let Err(e) = function_response_tx.send(text) {
-                                            error!("Failed to queue function call response: {}", e);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to serialize function call response: {}", e);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            debug!(
-                                "📄 {}: {}",
-                                response.message_type,
-                                serde_json::to_string_pretty(&response.data).unwrap_or_default()
-                            );
-                        }
+            Ok(Message::Text(text)) => {
+                if let Some(logger) = &json_logger {
+                    if let Err(error) = logger.lock().await.record("SERVER", &text) {
+                        error!("Failed to write Voice Agent JSON log: {}", error);
                     }
                 }
-                Err(e) => {
-                    error!("Failed to parse response: {}", e);
-                    debug!("📨 Raw response: {}", text);
+                match serde_json::from_str::<VoiceAgentResponse>(&text) {
+                    Ok(response) => {
+                        debug!("📨 Message Type: {}", response.message_type);
+
+                        match response.message_type.as_str() {
+                            "ConversationText" => {
+                                let role = response
+                                    .data
+                                    .get("role")
+                                    .and_then(|r| r.as_str())
+                                    .unwrap_or("");
+                                let content = response
+                                    .data
+                                    .get("content")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("");
+                                let behavior = response
+                                    .data
+                                    .get("conversational_behavior")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or("default");
+                                match role {
+                                    "user" => info!("👤 You: {}", content),
+                                    "assistant" if behavior != "default" => {
+                                        info!("🤖 Agent ({}): {}", behavior, content)
+                                    }
+                                    "assistant" => info!("🤖 Agent: {}", content),
+                                    _ => debug!("ConversationText ({}): {}", role, content),
+                                }
+                            }
+                            "FrustrationDetected" => {
+                                let count = response
+                                    .data
+                                    .get("count")
+                                    .and_then(|value| value.as_u64())
+                                    .unwrap_or(0);
+                                let escalated = response
+                                    .data
+                                    .get("escalated")
+                                    .and_then(|value| value.as_bool())
+                                    .unwrap_or(false);
+                                if escalated {
+                                    warn!("Think Live detected frustration (count {count}); escalation threshold reached");
+                                } else {
+                                    info!("Think Live detected frustration (count {count})");
+                                }
+                            }
+                            "ThinkLiveUpdated" => info!("Think Live settings updated"),
+                            "AgentThinking" => {
+                                debug!("🤔 Agent is thinking...");
+                            }
+                            "AgentStartedSpeaking" => {
+                                playback.clear();
+                                debug!("🗣️ Agent is speaking...");
+                            }
+                            "UserStartedSpeaking" => {
+                                playback.clear();
+                                debug!("🎙️ User started speaking");
+                            }
+                            "AgentAudioDone" => {
+                                debug!("🔊 Agent audio done");
+                            }
+                            "EndOfTurn" => log_end_of_turn(&response.data),
+                            "TurnInfo"
+                                if response.data.get("event").and_then(|value| value.as_str())
+                                    == Some("EndOfTurn") =>
+                            {
+                                log_end_of_turn(&response.data);
+                            }
+                            "Welcome" => {
+                                let request_id = response
+                                    .data
+                                    .get("request_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                debug!("👋 Connected: request_id={}", request_id);
+                                if verbose {
+                                    info!("Request ID: {}", request_id);
+                                }
+                            }
+                            "SettingsApplied" => {
+                                settings_applied = true;
+                                debug!("✅ Settings applied");
+                            }
+                            "Error" => {
+                                let desc = response
+                                    .data
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown");
+                                let code = response
+                                    .data
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                error!("❌ Agent error [{}]: {}", code, desc);
+                                if !settings_applied {
+                                    print_settings_json_for_validation_error(&settings_json);
+                                }
+                            }
+                            "Warning" => {
+                                let desc = response
+                                    .data
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown");
+                                let code = response
+                                    .data
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                log::warn!("⚠️ Agent warning [{}]: {}", code, desc);
+                            }
+                            "FunctionCallRequest" => {
+                                let functions = response
+                                    .data
+                                    .get("functions")
+                                    .and_then(|f| f.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+
+                                for function in functions {
+                                    let id = function
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let name = function
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let arguments = function
+                                        .get("arguments")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("{}");
+                                    let client_side = function
+                                        .get("client_side")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+
+                                    if !client_side {
+                                        debug!(
+                                            "Ignoring server-side function call request: {}",
+                                            name
+                                        );
+                                        continue;
+                                    }
+
+                                    info!("🔧 Function call: {}({})", name, arguments);
+                                    if name == "wait_a_few_seconds" {
+                                        let response_tx = function_response_tx.clone();
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(std::time::Duration::from_secs(3))
+                                                .await;
+                                            let function_response = serde_json::json!({
+                                                "type": "FunctionCallResponse",
+                                                "id": id,
+                                                "name": name,
+                                                "content": serde_json::json!({
+                                                    "message": "Finished waiting after three seconds."
+                                                }).to_string(),
+                                            });
+                                            if let Err(error) =
+                                                response_tx.send(function_response.to_string())
+                                            {
+                                                error!(
+                                                    "Failed to queue delayed function response: {}",
+                                                    error
+                                                );
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                    let content = execute_sample_function(&name, arguments);
+
+                                    let function_response = serde_json::json!({
+                                        "type": "FunctionCallResponse",
+                                        "id": id,
+                                        "name": name,
+                                        "content": content,
+                                    });
+                                    match serde_json::to_string(&function_response) {
+                                        Ok(text) => {
+                                            if let Err(e) = function_response_tx.send(text) {
+                                                error!(
+                                                    "Failed to queue function call response: {}",
+                                                    e
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            error!(
+                                                "Failed to serialize function call response: {}",
+                                                e
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                debug!(
+                                    "📄 {}: {}",
+                                    response.message_type,
+                                    serde_json::to_string_pretty(&response.data)
+                                        .unwrap_or_default()
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("Failed to parse response: {}", e);
+                        debug!("📨 Raw response: {}", text);
+                    }
                 }
-            },
+            }
             Ok(Message::Binary(data)) => {
                 debug!("🔊 Received binary audio data: {} bytes", data.len());
                 if mute_on_playback {
@@ -1853,7 +2358,7 @@ async fn handle_voice_agent_responses(
                 }
 
                 // Handle binary audio data directly
-                if let Err(e) = audio_tx.send(data.to_vec()) {
+                if let Err(e) = playback.play_audio(data.to_vec()) {
                     error!("Failed to send binary audio to player: {}", e);
                 }
             }
@@ -1879,14 +2384,29 @@ async fn handle_voice_agent_responses(
     }
 }
 
+fn log_end_of_turn(data: &serde_json::Value) {
+    let trigger = data.get("trigger").and_then(|value| value.as_str());
+    let transcript = data.get("transcript").and_then(|value| value.as_str());
+
+    match (trigger, transcript) {
+        (Some(trigger), Some(transcript)) => {
+            info!("🛑 End of turn ({trigger}): {transcript}");
+        }
+        (Some(trigger), None) => info!("🛑 End of turn ({trigger})"),
+        (None, Some(transcript)) => info!("🛑 End of turn: {transcript}"),
+        (None, None) => info!("🛑 End of turn"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging; defaults to "info" but RUST_LOG overrides (e.g. RUST_LOG=debug)
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .target(env_logger::Target::Stdout)
+        .format_suffix("\r\n")
         .init();
 
-    dotenv::dotenv().ok();
+    dotenvy::dotenv().ok();
 
     let args = Args::parse();
     match args.command {
@@ -1912,7 +2432,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn create_agent_configuration(
     args: ConfigCreateArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    validate_aec_options(&args.launch)?;
     validate_think_options(&args.launch)?;
+    validate_think_live_options(&args.launch)?;
     validate_speak_options(&args.launch)?;
     let api_key = env::var("DEEPGRAM_API_KEY")
         .map_err(|_| "DEEPGRAM_API_KEY environment variable not set")?;
@@ -1921,7 +2443,11 @@ async fn create_agent_configuration(
     let eleven_labs_api_key = load_eleven_labs_api_key(&args.launch)?;
     let audio_capture = AudioCapture::new(args.launch.audio_sample_rate)?;
     let sample_rate = audio_capture.config.sample_rate.0;
-    let config = config_from_options(&args.launch, sample_rate, eleven_labs_api_key);
+    let config = config_from_options(
+        &args.launch,
+        voice_agent_input_sample_rate(sample_rate),
+        eleven_labs_api_key,
+    );
     let agent_id = create_reusable_agent_config(
         &api_key,
         &project_id,
@@ -1943,11 +2469,25 @@ async fn run_voice_agent(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Load environment variables
 
+    validate_aec_options(&args)?;
     validate_think_options(&args)?;
+    validate_think_live_options(&args)?;
     validate_speak_options(&args)?;
 
     let api_key = env::var("DEEPGRAM_API_KEY")
         .map_err(|_| "DEEPGRAM_API_KEY environment variable not set")?;
+
+    let mut json_logger = args
+        .json_log
+        .as_deref()
+        .map(json_logging::JsonPayloadLogger::open)
+        .transpose()?;
+    if let Some(logger) = &json_logger {
+        info!(
+            "Logging Voice Agent JSON messages to {}",
+            logger.path().display()
+        );
+    }
 
     // Load Eleven Labs API key if using eleven_labs speak provider
     let eleven_labs_api_key = load_eleven_labs_api_key(&args)?;
@@ -1968,22 +2508,51 @@ async fn run_voice_agent(
     // Create microphone control flag - start with mic enabled
     let mic_enabled = Arc::new(AtomicBool::new(true));
 
-    // Create channels for audio data
+    // AEC output is bounded so backpressure cannot grow memory or block a
+    // device callback. The legacy path retains its existing unbounded queue.
+    #[cfg(feature = "aec")]
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
+    #[cfg(not(feature = "aec"))]
     let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (playback_tx, playback_rx) = std_mpsc::channel::<Vec<u8>>();
+    let (playback_control, playback_rx) = PlaybackControl::channel();
 
     // Channel for outbound text messages (e.g. FunctionCallResponse) generated
     // while handling WebSocket responses, forwarded to the socket alongside audio.
     let (function_response_tx, mut function_response_rx) = mpsc::unbounded_channel::<String>();
 
-    let mute_on_playback = !args.no_mic_mute;
+    let mute_on_playback = args.mic_mute;
+    #[cfg(feature = "aec")]
+    info!("AEC enabled; microphone capture remains active during speaker playback");
     if !mute_on_playback {
         info!("Microphone muting during playback is disabled");
     }
 
+    #[cfg(feature = "aec")]
+    let aec_worker = aec::AecWorker::spawn(args.aec_delay_ms, audio_tx.clone())?;
+    #[cfg(feature = "aec")]
+    let aec_sender_for_player = aec_worker.sender();
+    #[cfg(feature = "aec")]
+    let aec_shutdown = aec_worker.stop_handle();
+
     // Initialize audio player in a separate thread
     let mic_enabled_for_player = Arc::clone(&mic_enabled);
+    let player_generation = Arc::clone(&playback_control.generation);
     std::thread::spawn(move || {
+        #[cfg(feature = "aec")]
+        let audio_player = match AudioPlayer::new(
+            aec_sender_for_player,
+            Arc::clone(&player_generation),
+            mic_enabled_for_player,
+            mute_on_playback,
+            true,
+        ) {
+            Ok(player) => player,
+            Err(e) => {
+                error!("Failed to create AEC speaker output: {}", e);
+                return;
+            }
+        };
+        #[cfg(not(feature = "aec"))]
         let audio_player = match AudioPlayer::new(mic_enabled_for_player, mute_on_playback, false) {
             Ok(player) => player,
             Err(e) => {
@@ -1992,18 +2561,40 @@ async fn run_voice_agent(
             }
         };
 
-        for audio_data in playback_rx {
-            if let Err(e) = audio_player.play_audio(audio_data) {
-                error!("Failed to play audio: {}", e);
+        let mut active_generation = player_generation.load(Ordering::Acquire);
+        for command in playback_rx {
+            let current_generation = player_generation.load(Ordering::Acquire);
+            if current_generation != active_generation {
+                audio_player.clear();
+                active_generation = current_generation;
+            }
+            match command {
+                PlaybackCommand::Clear { generation } => {
+                    if generation >= active_generation {
+                        audio_player.clear();
+                        active_generation = generation;
+                    }
+                }
+                PlaybackCommand::Audio { generation, data } if generation == active_generation => {
+                    #[cfg(feature = "aec")]
+                    let result = audio_player.play_audio(data, generation);
+                    #[cfg(not(feature = "aec"))]
+                    let result = audio_player.play_audio(data);
+                    if let Err(e) = result {
+                        #[cfg(feature = "aec")]
+                        audio_aec::log_playback_error(e.as_ref());
+                        #[cfg(not(feature = "aec"))]
+                        error!("Failed to play audio: {}", e);
+                    }
+                }
+                PlaybackCommand::Audio { .. } => {}
             }
         }
     });
 
-    // Start audio capture with microphone control
-    let mic_enabled_for_capture = Arc::clone(&mic_enabled);
+    #[cfg(not(feature = "aec"))]
     let _stream =
-        audio_capture.start_capture(audio_tx, mic_enabled_for_capture, &args.audio_encoding)?;
-    debug!("Audio capture started");
+        audio_capture.start_capture(audio_tx, Arc::clone(&mic_enabled), &args.audio_encoding)?;
 
     let mut audio_writer = args
         .save_audio
@@ -2018,7 +2609,8 @@ async fn run_voice_agent(
         info!("Saving encoded microphone audio to {}", path.display());
     }
 
-    let mut config = config_from_options(&args, sample_rate, eleven_labs_api_key);
+    let wire_sample_rate = voice_agent_input_sample_rate(sample_rate);
+    let mut config = config_from_options(&args, wire_sample_rate, eleven_labs_api_key);
     if let Some(agent_id) = agent_config_id {
         config.agent = AgentConfiguration::Reference(agent_id.to_string());
     }
@@ -2027,7 +2619,7 @@ async fn run_voice_agent(
     let mut ws_stream = connect_to_voice_agent(
         &api_key,
         &args.endpoint,
-        sample_rate,
+        wire_sample_rate,
         channels,
         args.verbose,
         true,
@@ -2035,11 +2627,14 @@ async fn run_voice_agent(
     .await?;
 
     // Deepgram requires the server's Welcome message before receiving Settings.
-    let welcome = ws_stream
+    let welcome_message = ws_stream
         .next()
         .await
         .ok_or("Voice Agent connection closed before Welcome message")??;
-    let welcome = match welcome {
+    if let (Some(logger), Message::Text(text)) = (&mut json_logger, &welcome_message) {
+        logger.record("SERVER", text)?;
+    }
+    let welcome = match welcome_message {
         Message::Text(text) => serde_json::from_str::<VoiceAgentResponse>(&text)
             .map_err(|error| format!("invalid Voice Agent Welcome message: {error}"))?,
         message => {
@@ -2077,34 +2672,57 @@ async fn run_voice_agent(
     }
 
     let (mut ws_sender, ws_receiver) = ws_stream.split();
-    ws_sender.send(Message::Text(config_json.into())).await?;
+    ws_sender
+        .send(Message::Text(config_json.clone().into()))
+        .await?;
+    if let Some(logger) = &mut json_logger {
+        logger.record("CLIENT", &config_json)?;
+    }
     debug!("✅ Settings configuration sent successfully");
 
     // Wait a moment for configuration to be processed
     sleep(Duration::from_millis(500)).await;
 
     // Spawn task to handle WebSocket responses
-    let playback_tx_clone = playback_tx.clone();
+    let playback_for_ws = playback_control.clone();
     let mic_enabled_for_ws = Arc::clone(&mic_enabled);
-    let response_handle = tokio::spawn(async move {
+    let json_logger = json_logger.map(|logger| Arc::new(tokio::sync::Mutex::new(logger)));
+    let response_json_logger = json_logger.clone();
+    let response_settings_json = config_json.clone();
+    let verbose = args.verbose;
+    let force_end_turn_supported = args.listen_provider == "deepgram"
+        && args.listen_model.starts_with("flux-")
+        && args.listen_version.as_deref() == Some("v2");
+    let mut response_handle = tokio::spawn(async move {
         handle_voice_agent_responses(
             ws_receiver,
-            playback_tx_clone,
+            playback_for_ws,
             mic_enabled_for_ws,
             mute_on_playback,
-            args.verbose,
+            verbose,
             function_response_tx,
+            response_json_logger,
+            response_settings_json,
         )
         .await;
     });
 
     // Main loop: send audio data to WebSocket
     info!("🎤 Voice Agent is ready! Start speaking...");
-    info!("Press Ctrl+C to stop");
+    let keyboard_controls = cli_keyboard::KeyboardControls::start();
+    if keyboard_controls.enabled {
+        info!("Keyboard controls: f sends ForceEndTurn (Flux V2 only); Ctrl+C stops");
+    } else {
+        info!("Press Ctrl+C to stop");
+    }
 
-    let audio_handle = tokio::spawn(async move {
+    #[cfg(feature = "aec")]
+    let audio_aec_shutdown = aec_shutdown.clone();
+    let mut audio_handle = tokio::spawn(async move {
         let mut packet_count = 0u64;
         let mut function_responses_closed = false;
+        let mut keyboard_controls = keyboard_controls;
+        let mut keyboard_controls_open = keyboard_controls.enabled;
 
         loop {
             tokio::select! {
@@ -2134,12 +2752,48 @@ async fn run_voice_agent(
                     match function_response {
                         Some(text) => {
                             debug!("📤 Sending function call response: {}", text);
-                            if let Err(e) = ws_sender.send(Message::Text(text.into())).await {
+                            if let Err(e) = ws_sender.send(Message::Text(text.clone().into())).await {
                                 error!("❌ Failed to send function call response: {}", e);
                                 break;
                             }
+                            if let Some(logger) = &json_logger {
+                                if let Err(e) = logger.lock().await.record("CLIENT", &text) {
+                                    error!("Failed to write Voice Agent JSON log: {}", e);
+                                    break;
+                                }
+                            }
                         }
                         None => function_responses_closed = true,
+                    }
+                }
+                keyboard_command = keyboard_controls.commands.recv(), if keyboard_controls_open => {
+                    match keyboard_command {
+                        Some(cli_keyboard::KeyboardCommand::ForceEndTurn) => {
+                            if !force_end_turn_supported {
+                                warn!("ForceEndTurn requires --listen-provider deepgram, a Flux listen model, and --listen-version v2");
+                                continue;
+                            }
+
+                            let text = serde_json::json!({"type": "ForceEndTurn"}).to_string();
+                            if let Err(error) = ws_sender.send(Message::Text(text.clone().into())).await {
+                                error!("Failed to send ForceEndTurn: {}", error);
+                                break;
+                            }
+                            if let Some(logger) = &json_logger {
+                                if let Err(error) = logger.lock().await.record("CLIENT", &text) {
+                                    error!("Failed to write Voice Agent JSON log: {}", error);
+                                    break;
+                                }
+                            }
+                            info!("Sent ForceEndTurn");
+                        }
+                        Some(cli_keyboard::KeyboardCommand::Stop) => {
+                            info!("Received Ctrl+C, shutting down...");
+                            #[cfg(feature = "aec")]
+                            audio_aec_shutdown.request_stop();
+                            break;
+                        }
+                        None => keyboard_controls_open = false,
                     }
                 }
             }
@@ -2152,12 +2806,27 @@ async fn run_voice_agent(
         }
     });
 
+    // Start AEC capture after the outbound receiver is polling so slow
+    // WebSocket setup cannot fill the bounded AEC audio queue.
+    #[cfg(feature = "aec")]
+    let _aec_capture_stream = audio_aec::start_capture(
+        &audio_capture,
+        aec_worker.sender(),
+        Arc::clone(&mic_enabled),
+        mute_on_playback,
+    )?;
+    debug!("Audio capture started");
+
     // Wait for either task to complete or for Ctrl+C
+    let mut response_completed = false;
+    let mut audio_completed = false;
     tokio::select! {
-        _ = response_handle => {
+        _ = &mut response_handle => {
+            response_completed = true;
             debug!("Response handler completed");
         }
-        _ = audio_handle => {
+        _ = &mut audio_handle => {
+            audio_completed = true;
             debug!("Audio handler completed");
         }
         _ = tokio::signal::ctrl_c() => {
@@ -2165,6 +2834,20 @@ async fn run_voice_agent(
         }
     }
 
+    if !response_completed {
+        response_handle.abort();
+        let _ = response_handle.await;
+    }
+    playback_control.clear();
+    #[cfg(feature = "aec")]
+    {
+        drop(_aec_capture_stream);
+        aec_shutdown.request_stop();
+    }
+    if !audio_completed {
+        audio_handle.abort();
+        let _ = audio_handle.await;
+    }
     info!("🛑 Voice Agent stopped");
     Ok(())
 }
@@ -2213,6 +2896,10 @@ mod tests {
             None,
             None,
             false,
+            None,
+            false,
+            None,
+            None,
         );
 
         serde_json::to_value(config).expect("settings config should serialize")
@@ -2353,6 +3040,10 @@ mod tests {
             Some("session-token"),
             None,
             false,
+            None,
+            false,
+            None,
+            None,
         );
         let config = serde_json::to_value(config).expect("settings should serialize");
 
