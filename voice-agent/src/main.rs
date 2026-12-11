@@ -370,15 +370,9 @@ struct LaunchOptions {
     #[arg(long)]
     verbose: bool,
 
-    /// Disable microphone muting during agent audio playback
-    #[arg(
-        long,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        default_value_t = true
-    )]
-    no_mic_mute: bool,
+    /// Mute microphone capture during agent audio playback
+    #[arg(long)]
+    mic_mute: bool,
 
     /// Register a set of sample client-side functions (get_current_time, roll_dice,
     /// get_weather) so the agent can call tools mid-conversation
@@ -2489,7 +2483,7 @@ async fn run_voice_agent(
     // while handling WebSocket responses, forwarded to the socket alongside audio.
     let (function_response_tx, mut function_response_rx) = mpsc::unbounded_channel::<String>();
 
-    let mute_on_playback = !args.no_mic_mute;
+    let mute_on_playback = args.mic_mute;
     #[cfg(feature = "aec")]
     info!("AEC enabled; microphone capture remains active during speaker playback");
     if !mute_on_playback {

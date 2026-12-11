@@ -12,7 +12,7 @@ This is a Rust application that demonstrates bidirectional conversation using De
 - **Flexible CLI Configuration**: Configure endpoint, TTS model, LLM provider, and custom headers via command-line flags
 - **Reusable Agent Configurations**: Save agent settings to a Deepgram project and reuse them by UUID through dedicated subcommands
 - **Audio Response Handling**: Plays agent audio through CPAL when default AEC is enabled; `--no-default-features` uses the legacy rodio path
-- **Smart Microphone Control**: AEC keeps capture live by default; `--no-mic-mute=false` opts into muting during playback and re-enables capture after 600ms of silence
+- **Smart Microphone Control**: AEC keeps capture live by default; `--mic-mute` opts into muting during playback and re-enables capture after 600ms of silence
 - **Silent Packet Injection**: Sends silent audio frames while explicitly muted to keep the WebSocket connection alive
 - **Sample Function Calling**: Optionally register sample client-side tools (`--enable-sample-functions`) to exercise the agent's function-calling flow
 - **Think Live**: Optionally add Deepgram's conversational orchestration model for backchannels, presence checks, frustration events, and dynamic filler
@@ -101,7 +101,7 @@ cargo run -p voice-agent -- --aec-delay-ms 116
 cargo run -p voice-agent -- tui
 ```
 
-The AEC build keeps microphone capture active while the agent speaks and uses the samples actually written to the selected speaker device as its render reference. Capture and render are resampled to 48 kHz mono for AEC3; processed microphone audio is sent as 24 kHz mono linear16. When Deepgram reports `UserStartedSpeaking`, queued agent playback is cleared immediately. The initial delay estimate is adaptive unless `--aec-delay-ms` or `AEC_DELAY_MS` sets a value from 0 through 500 ms. AEC builds require `--audio-encoding linear16`; `--audio-sample-rate` still selects the microphone device rate. `--no-mic-mute` defaults to true; pass `--no-mic-mute=false` to mute capture during playback.
+The AEC build keeps microphone capture active while the agent speaks and uses the samples actually written to the selected speaker device as its render reference. Capture and render are resampled to 48 kHz mono for AEC3; processed microphone audio is sent as 24 kHz mono linear16. When Deepgram reports `UserStartedSpeaking`, queued agent playback is cleared immediately. The initial delay estimate is adaptive unless `--aec-delay-ms` or `AEC_DELAY_MS` sets a value from 0 through 500 ms. AEC builds require `--audio-encoding linear16`; `--audio-sample-rate` still selects the microphone device rate. Microphone muting is off by default; pass `--mic-mute` to mute capture during playback.
 
 User messages, agent messages, and client-side injection/control messages use different colors in the event pane.
 
@@ -164,7 +164,7 @@ cargo run
 | `--function-agent-filler-interval-ms <MS>` | Server default | Silence interval between additional fillers (1000–60000 ms when enabled) |
 | `--prompt <TEXT>` | Concise responses | System prompt / instructions for the agent; overrides the default concise-response prompt |
 | `--verbose` | _(off)_ | Print full Settings JSON at startup and the Voice Agent request ID after connecting |
-| `--no-mic-mute[=<BOOL>]` | `true` | Keep mic capture live during playback; pass `false` to mute it |
+| `--mic-mute` | _(off)_ | Mute microphone capture during agent playback; it resumes after 600 ms of silence |
 | `--enable-sample-functions` | _(off)_ | Register sample client-side functions (`get_current_time`, `roll_dice`, `get_weather`) so the agent can call tools mid-conversation |
 
 ## Example Commands
@@ -192,7 +192,7 @@ cargo run -- --speak-model aura-2-apollo-en
 cargo run -- --prompt "You are a helpful assistant that speaks only in rhymes."
 
 # Opt into muting the microphone during playback
-cargo run -- --no-mic-mute=false
+cargo run -- --mic-mute
 
 # Log Voice Agent JSON messages while audio continues over binary frames
 cargo run -- --json-log voice-agent-messages.log
@@ -460,7 +460,7 @@ This application uses Deepgram's Voice Agent API. For more information:
 ## Current Features
 
 - **Full Audio Playback**: Plays agent audio through the AEC speaker path by default, with a rodio fallback in `--no-default-features` builds
-- **Smart Microphone Management**: Keeps capture live with AEC by default; `--no-mic-mute=false` enables playback muting
+- **Smart Microphone Management**: Keeps capture live with AEC by default; `--mic-mute` enables playback muting
 - **Silent Packet Injection**: Keeps the WebSocket connection alive while the microphone is explicitly muted
 - **Real-time Audio Streaming**: Continuous audio capture and streaming to Deepgram
 - **Multiple Message Types**: Handles user transcripts, agent transcripts, thinking status, and audio data

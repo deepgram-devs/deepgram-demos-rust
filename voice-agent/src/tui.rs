@@ -1974,7 +1974,7 @@ async fn worker_loop(
     let aec_worker = aec::AecWorker::spawn(args.aec_delay_ms, audio_tx.clone())?;
     #[cfg(feature = "aec")]
     let aec_sender_for_player = aec_worker.sender();
-    let mute = !args.no_mic_mute;
+    let mute = args.mic_mute;
     let mic_for_player = mic.clone();
     let player_generation = Arc::clone(&playback_control.generation);
     std::thread::spawn(move || {

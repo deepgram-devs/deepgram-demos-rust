@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changed
+- Replaced the inverted microphone-muting opt-in with `--mic-mute`; microphone muting remains off by default.
+
 ## [0.1.7] - 2026-11-17
 
 ### Added
@@ -17,7 +20,7 @@
 - Kept the AEC speaker-reference startup status out of the TUI while retaining it in standard CLI logs.
 
 ### Security
-- Updated locked `openssl`, `rustix`, and Windows `clipboard-win` to patched/non-yanked releases for the Voice Agent dependency graph; recorded the full-workspace audit findings in `AEC_DEPENDENCY_AUDIT.md`.
+- Updated locked `openssl`, `rustix`, and Windows `clipboard-win` to patched/non-yanked releases for the Voice Agent dependency graph.
 
 ## [0.1.6] - 2026-11-05
 
@@ -32,9 +35,6 @@
 - AEC builds keep microphone capture active during playback and stream only processed 24 kHz mono linear16 audio.
 - Set `--no-mic-mute` to true by default; `--no-mic-mute=false` opts into playback muting.
 - Added the pinned, optional `aec3` 0.4.0 dependency with default features disabled.
-
-### Security
-- Recorded the AEC3 dependency audit and remaining workspace-wide RustSec findings in `AEC_DEPENDENCY_AUDIT.md`.
 
 ## [0.1.5] - 2026-11-02
 
