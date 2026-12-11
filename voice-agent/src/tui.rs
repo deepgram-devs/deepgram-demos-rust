@@ -2,7 +2,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufWriter, Write},
-    sync::{mpsc as std_mpsc, Arc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -334,6 +334,8 @@ enum Command {
     Stt,
     SttLanguage,
     UpdateThink,
+    UpdateThinkLive,
+    DynamicFiller,
     ToggleTimestamps,
     ToggleJsonLogging,
     CopyConversation,
@@ -351,6 +353,7 @@ enum InputMode {
     AgentMessage,
     UserMessage,
     ThinkModel,
+    ThinkLiveSensitivity,
 }
 
 const COMMANDS: &[(&str, &str, Command, Option<&str>)] = &[
@@ -409,6 +412,12 @@ const COMMANDS: &[(&str, &str, Command, Option<&str>)] = &[
         None,
     ),
     (
+        "Adjust Think Live backchannel sensitivity",
+        "Change sensitivity and send the complete Think Live provider block",
+        Command::UpdateThinkLive,
+        None,
+    ),
+    (
         "Toggle message timestamps",
         "Show or hide timestamps for all user and agent messages",
         Command::ToggleTimestamps,
@@ -436,6 +445,12 @@ const COMMANDS: &[(&str, &str, Command, Option<&str>)] = &[
         "Inject agent message",
         "Send InjectAgentMessage with a behavior",
         Command::InjectAgent,
+        None,
+    ),
+    (
+        "Request dynamic agent filler",
+        "Ask Think Live to generate one short filler line",
+        Command::DynamicFiller,
         None,
     ),
     (
@@ -796,6 +811,7 @@ pub async fn run(
     args: LaunchOptions,
     project_id: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    validate_think_live_options(&args)?;
     let (worker_tx, mut events) = mpsc::unbounded_channel::<String>();
     let mut worker: Option<mpsc::UnboundedSender<WorkerCommand>> = None;
     let saved_config = config::load().unwrap_or_else(|error| {
@@ -1111,6 +1127,10 @@ fn draw_input(f: &mut ratatui::Frame, ui: &Ui) {
         Some(InputMode::ThinkModel) => (
             " UPDATE THINK MODEL ",
             "Enter sends this model with the current system prompt",
+        ),
+        Some(InputMode::ThinkLiveSensitivity) => (
+            " THINK LIVE BACKCHANNEL SENSITIVITY ",
+            "Enter a value from 0 to 1; other configured settings are retained",
         ),
         None => (" INPUT ", ""),
     };
@@ -1438,6 +1458,33 @@ async fn handle_key(
                 ui.input_behavior = (ui.input_behavior + 1) % 3;
             }
             KeyCode::Enter => {
+                if matches!(mode, InputMode::ThinkLiveSensitivity) {
+                    let Ok(sensitivity) = ui.input_buffer.trim().parse::<f32>() else {
+                        ui.push_warning("Enter a number from 0 through 1");
+                        return Ok(false);
+                    };
+                    if !sensitivity.is_finite() || !(0.0..=1.0).contains(&sensitivity) {
+                        ui.push_warning("Backchannel sensitivity must be from 0 through 1");
+                        return Ok(false);
+                    }
+                    match (worker, think_live_provider_json(args)) {
+                        (Some(tx), Some(mut provider)) => {
+                            provider["agent_backchannel_sensitivity"] =
+                                serde_json::json!(sensitivity);
+                            let message = serde_json::json!({
+                                "type": "UpdateThink_Live",
+                                "think_live": {"provider": provider},
+                            });
+                            let _ = tx.send(WorkerCommand::Json(message.to_string()));
+                            ui.push_client("→ UpdateThink_Live sent; waiting for ThinkLiveUpdated");
+                        }
+                        _ => ui.push_warning(
+                            "Connect with --think-live to update Think Live settings",
+                        ),
+                    }
+                    ui.input_mode = None;
+                    return Ok(false);
+                }
                 if let Some(tx) = worker {
                     let json = match mode {
                         InputMode::AgentMessage => {
@@ -1456,12 +1503,18 @@ async fn handle_key(
                             "type": "UpdateThink",
                             "think": {"provider": {"type": args.think_type, "model": ui.input_buffer}, "prompt": ui.prompt}
                         }),
+                        InputMode::ThinkLiveSensitivity => {
+                            unreachable!("handled before message construction")
+                        }
                     };
                     let _ = tx.send(WorkerCommand::Json(json.to_string()));
                     ui.push_client(match mode {
                         InputMode::AgentMessage => "→ InjectAgentMessage sent",
                         InputMode::UserMessage => "→ InjectUserMessage sent",
                         InputMode::ThinkModel => "→ UpdateThink sent",
+                        InputMode::ThinkLiveSensitivity => {
+                            unreachable!("handled before message construction")
+                        }
                     });
                 }
                 ui.input_mode = None;
@@ -1773,6 +1826,22 @@ async fn execute_command(
             ui.input_buffer = args.think_model.clone();
             ui.input_cursor = ui.input_buffer.len();
         }
+        Command::UpdateThinkLive => {
+            if !args.think_live {
+                ui.push_warning(
+                    "Start the TUI with --think-live before updating Think Live settings",
+                );
+            } else if worker.is_none() {
+                ui.push_warning("Connect to a Voice Agent before updating Think Live settings");
+            } else {
+                ui.input_mode = Some(InputMode::ThinkLiveSensitivity);
+                ui.input_buffer = format!(
+                    "{}",
+                    args.think_live_backchannel_sensitivity.unwrap_or(0.73)
+                );
+                ui.input_cursor = ui.input_buffer.len();
+            }
+        }
         Command::ToggleTimestamps => {
             ui.timestamps = !ui.timestamps;
             ui.user_config.show_timestamps = ui.timestamps;
@@ -1834,6 +1903,23 @@ async fn execute_command(
             ui.input_cursor = 0;
             ui.input_behavior = 0;
         }
+        Command::DynamicFiller => {
+            if let Some(tx) = worker {
+                if args.think_live {
+                    let message = serde_json::json!({
+                        "type": "InjectAgentMessage",
+                        "behavior": "default",
+                        "is_dynamic": true,
+                    });
+                    let _ = tx.send(WorkerCommand::Json(message.to_string()));
+                    ui.push_client("→ Dynamic InjectAgentMessage sent");
+                } else {
+                    ui.push_warning("Start the TUI with --think-live to request dynamic filler");
+                }
+            } else {
+                ui.push_warning("Connect to a Voice Agent before requesting dynamic filler");
+            }
+        }
         Command::InjectUser => {
             ui.input_mode = Some(InputMode::UserMessage);
             ui.input_buffer.clear();
@@ -1870,29 +1956,102 @@ async fn worker_loop(
     json_logging: bool,
     reusable_config_id: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    validate_aec_options(&args)?;
+    validate_think_live_options(&args)?;
     validate_speak_options(&args)?;
     let key = env::var("DEEPGRAM_API_KEY").map_err(|_| "DEEPGRAM_API_KEY is not set")?;
     let capture = AudioCapture::new(args.audio_sample_rate)?;
     let rate = capture.config.sample_rate.0;
     let channels = capture.config.channels;
+    let wire_rate = voice_agent_input_sample_rate(rate);
     let mic = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    #[cfg(feature = "aec")]
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
+    #[cfg(not(feature = "aec"))]
     let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (play_tx, play_rx) = std_mpsc::channel::<Vec<u8>>();
+    let (playback_control, playback_rx) = PlaybackControl::channel();
+    #[cfg(feature = "aec")]
+    let aec_worker = aec::AecWorker::spawn(args.aec_delay_ms, audio_tx.clone())?;
+    #[cfg(feature = "aec")]
+    let aec_sender_for_player = aec_worker.sender();
     let mute = !args.no_mic_mute;
     let mic_for_player = mic.clone();
+    let player_generation = Arc::clone(&playback_control.generation);
     std::thread::spawn(move || {
-        if let Ok(player) = AudioPlayer::new(mic_for_player, mute, true) {
-            for audio in play_rx {
-                let _ = player.play_audio(audio);
+        #[cfg(feature = "aec")]
+        let player = match AudioPlayer::new(
+            aec_sender_for_player,
+            Arc::clone(&player_generation),
+            mic_for_player,
+            mute,
+            false,
+        ) {
+            Ok(player) => player,
+            Err(error) => {
+                log::error!("Failed to create AEC speaker output: {error}");
+                return;
+            }
+        };
+        #[cfg(not(feature = "aec"))]
+        let player = match AudioPlayer::new(mic_for_player, mute, true) {
+            Ok(player) => player,
+            Err(error) => {
+                log::error!("Failed to create audio player: {error}");
+                return;
+            }
+        };
+
+        let mut active_generation = player_generation.load(std::sync::atomic::Ordering::Acquire);
+        for command in playback_rx {
+            let current_generation = player_generation.load(std::sync::atomic::Ordering::Acquire);
+            if current_generation != active_generation {
+                player.clear();
+                active_generation = current_generation;
+            }
+            match command {
+                PlaybackCommand::Clear { generation } => {
+                    if generation >= active_generation {
+                        player.clear();
+                        active_generation = generation;
+                    }
+                }
+                PlaybackCommand::Audio { generation, data } if generation == active_generation => {
+                    #[cfg(feature = "aec")]
+                    let result = player.play_audio(data, generation);
+                    #[cfg(not(feature = "aec"))]
+                    let result = player.play_audio(data);
+                    if let Err(error) = result {
+                        #[cfg(feature = "aec")]
+                        super::audio_aec::log_playback_error(error.as_ref());
+                        #[cfg(not(feature = "aec"))]
+                        log::warn!("Failed to play agent audio: {error}");
+                    }
+                }
+                PlaybackCommand::Audio { .. } => {}
             }
         }
     });
-    let mut ws =
-        connect_to_voice_agent(&key, &args.endpoint, rate, channels, args.verbose, false).await?;
+    let mut ws = connect_to_voice_agent(
+        &key,
+        &args.endpoint,
+        wire_rate,
+        channels,
+        args.verbose,
+        false,
+    )
+    .await?;
+    let mut payload_logger = args
+        .json_log
+        .as_deref()
+        .map(crate::json_logging::JsonPayloadLogger::open)
+        .transpose()?;
     let welcome = ws
         .next()
         .await
         .ok_or("Voice Agent connection closed before Welcome message")??;
+    if let (Some(logger), Message::Text(text)) = (&mut payload_logger, &welcome) {
+        logger.record("SERVER", text)?;
+    }
     let welcome_text = match welcome {
         Message::Text(text) => text.to_string(),
         message => {
@@ -1916,35 +2075,57 @@ async fn worker_loop(
         None
     };
     record_json_message(&mut json_history, &mut json_log, "SERVER", &welcome_text)?;
-    let mut config = config_from_options(&args, rate, load_eleven_labs_api_key(&args)?);
+    let mut config = config_from_options(&args, wire_rate, load_eleven_labs_api_key(&args)?);
     if let Some(agent_id) = reusable_config_id {
         config.agent = AgentConfiguration::Reference(agent_id);
     }
     let config = serde_json::to_string(&config)?;
     let (mut sink, mut stream) = ws.split();
     record_json_message(&mut json_history, &mut json_log, "CLIENT", &config)?;
-    sink.send(Message::Text(config.into())).await?;
+    sink.send(Message::Text(config.clone().into())).await?;
+    if let Some(logger) = &mut payload_logger {
+        logger.record("CLIENT", &config)?;
+    }
     let _ = out.send("__CONNECTED__".into());
+    if let Some(logger) = &payload_logger {
+        let _ = out.send(format!("__JSON_LOG__|{}", logger.path().display()));
+    }
     if let Some(log) = &json_log {
         let _ = out.send(format!("__JSON_LOG__|{}", log.path.display()));
     }
     // CPAL streams are not Send on some platforms (notably macOS). Keep the
     // stream on its own OS thread while the WebSocket worker remains Send.
+    let capture_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let capture_stop_for_thread = Arc::clone(&capture_stop);
+    #[cfg(feature = "aec")]
+    let capture_sender = aec_worker.sender();
+    #[cfg(not(feature = "aec"))]
     let encoding = args.audio_encoding.clone();
-    std::thread::spawn(move || {
-        if let Ok(_stream) = capture.start_capture(audio_tx, mic, &encoding) {
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
+    let capture_thread = std::thread::spawn(move || {
+        #[cfg(feature = "aec")]
+        let stream = super::audio_aec::start_capture(&capture, capture_sender, mic, mute);
+        #[cfg(not(feature = "aec"))]
+        let stream = capture.start_capture(audio_tx, mic, &encoding);
+        match stream {
+            Ok(_stream) => {
+                while !capture_stop_for_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
+            Err(error) => log::error!("Failed to start microphone capture: {error}"),
         }
     });
+    let _capture_guard = CaptureThreadGuard::new(capture_stop, capture_thread);
     loop {
         tokio::select! {
             Some(command) = commands.recv() => match command {
                 WorkerCommand::Stop => break,
                 WorkerCommand::Json(json) => {
                     record_json_message(&mut json_history, &mut json_log, "CLIENT", &json)?;
-                    sink.send(Message::Text(json.into())).await?
+                    sink.send(Message::Text(json.clone().into())).await?;
+                    if let Some(logger) = &mut payload_logger {
+                        logger.record("CLIENT", &json)?;
+                    }
                 }
                 WorkerCommand::SetJsonLogging(enabled) => {
                     if enabled && json_log.is_none() {
@@ -1966,13 +2147,37 @@ async fn worker_loop(
                 Message::Text(text) => {
                     let text = text.to_string();
                     record_json_message(&mut json_history, &mut json_log, "SERVER", &text)?;
+                    if let Some(logger) = &mut payload_logger {
+                        logger.record("SERVER", &text)?;
+                    }
                     if let Ok(response) = serde_json::from_str::<VoiceAgentResponse>(&text) {
                         match response.message_type.as_str() {
                             "ConversationText" => {
                                 let role = response.data.get("role").and_then(|v| v.as_str()).unwrap_or("?");
                                 let content = response.data.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                                let _ = out.send(format!("__MESSAGE__|{}|{}", if role == "user" { "You" } else { "Agent" }, content));
+                                let behavior = response.data.get("conversational_behavior").and_then(|v| v.as_str()).unwrap_or("default");
+                                let label = if role == "user" {
+                                    "You".to_string()
+                                } else if behavior == "default" {
+                                    "Agent".to_string()
+                                } else {
+                                    format!("Agent ({behavior})")
+                                };
+                                let _ = out.send(format!("__MESSAGE__|{label}|{content}"));
                             }
+                            "FrustrationDetected" => {
+                                let count = response.data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let escalated = response.data.get("escalated").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let message = format!("Think Live detected frustration (count {count})");
+                                if escalated {
+                                    let _ = out.send(format!("__WARNING__|{message}; escalation threshold reached"));
+                                } else {
+                                    let _ = out.send(message);
+                                }
+                            }
+                            "ThinkLiveUpdated" => { let _ = out.send("Think Live settings updated".into()); }
+                            "AgentStartedSpeaking" => playback_control.clear(),
+                            "UserStartedSpeaking" => playback_control.clear(),
                             "Warning" => { let _ = out.send(format!("__WARNING__|Warning: {}", response.data)); }
                             "Error" => {
                                 if args.verbose {
@@ -1984,13 +2189,14 @@ async fn worker_loop(
                         }
                     }
                 }
-                Message::Binary(audio) => { let _ = play_tx.send(audio.to_vec()); }
+                Message::Binary(audio) => { let _ = playback_control.play_audio(audio.to_vec()); }
                 _ => {}
             },
             Some(audio) = audio_rx.recv() => sink.send(Message::Binary(audio.into())).await?,
             else => break,
         }
     }
+    playback_control.clear();
     let _ = out.send("__DISCONNECTED__".into());
     Ok(())
 }

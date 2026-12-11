@@ -2,7 +2,7 @@
 
 This is a Rust application that demonstrates bidirectional conversation using Deepgram's Voice Agent WebSocket APIs. The application captures audio from your computer's microphone, streams it to Deepgram's Voice Agent, and handles the responses.
 
-⚠️ **IMPORTANT**: Please use headphones to avoid spoken audio, from the agent, back-feeding through your microphone. Alternatively, use `--no-mic-mute` if your setup handles echo cancellation externally.
+⚠️ **IMPORTANT**: AEC3 is enabled in the default build, so you can speak while the agent is playing audio. Acoustic conditions vary by microphone, speakers, and room; use headphones if you hear residual echo.
 
 ## Features
 
@@ -11,10 +11,11 @@ This is a Rust application that demonstrates bidirectional conversation using De
 - **Bidirectional Conversation**: Sends audio to the agent and receives responses
 - **Flexible CLI Configuration**: Configure endpoint, TTS model, LLM provider, and custom headers via command-line flags
 - **Reusable Agent Configurations**: Save agent settings to a Deepgram project and reuse them by UUID through dedicated subcommands
-- **Audio Response Handling**: Receives and plays back audio responses from the agent using rodio
-- **Smart Microphone Control**: Automatically disables microphone during agent speech and re-enables 600ms after silence (prevents feedback)
-- **Silent Packet Injection**: Sends silent audio frames while muted to keep the WebSocket connection alive
+- **Audio Response Handling**: Plays agent audio through CPAL when default AEC is enabled; `--no-default-features` uses the legacy rodio path
+- **Smart Microphone Control**: AEC keeps capture live by default; `--no-mic-mute=false` opts into muting during playback and re-enables capture after 600ms of silence
+- **Silent Packet Injection**: Sends silent audio frames while explicitly muted to keep the WebSocket connection alive
 - **Sample Function Calling**: Optionally register sample client-side tools (`--enable-sample-functions`) to exercise the agent's function-calling flow
+- **Think Live**: Optionally add Deepgram's conversational orchestration model for backchannels, presence checks, frustration events, and dynamic filler
 - **Interactive TUI**: Run the `tui` subcommand for a searchable command palette, live conversation text, prompt editing, TTS/STT selection, and Voice Agent control messages
 
 ## Function Calling
@@ -70,7 +71,7 @@ cargo build
 cargo run -- tui
 ```
 
-Press `Ctrl+P` to search all TUI commands. Connect from the palette, then use the prompt editor, TTS/STT selectors, control-message commands, **Toggle message timestamps**, or **Toggle verbose JSON logging**. Timestamped user and agent messages retain their original times in history, so toggling the option updates the complete conversation. When verbose JSON logging is enabled, the TUI extracts `request_id` from Deepgram’s `Welcome` message and writes every client and server JSON message for that session to `<temporary-directory>/<request_id>.txt`; if enabled mid-conversation, all retained earlier JSON messages are written before new messages. The path is shown in the event pane. The TUI displays `ConversationText` events as `You` and `Agent` messages while audio continues through the microphone and speakers.
+Press `Ctrl+P` to search all TUI commands. Connect from the palette, then use the prompt editor, TTS/STT selectors, control-message commands, **Toggle message timestamps**, or **Toggle verbose JSON logging**. Timestamped user and agent messages retain their original times in history, so toggling the option updates the complete conversation. When verbose JSON logging is enabled, the TUI extracts `request_id` from Deepgram’s `Welcome` message and writes every client and server JSON message for that session to `<temporary-directory>/<request_id>.txt`; if enabled mid-conversation, all retained earlier JSON messages are written before new messages. The path is shown in the event pane. The TUI displays `ConversationText` events as `You` and `Agent` messages, including Think Live behavior labels such as backchannel or filler, while audio continues through the microphone and speakers.
 
 The JSON log location is displayed in the warning color; click it to copy its fully qualified path to the clipboard.
 
@@ -84,9 +85,27 @@ Use **Copy request ID** to copy only the current Deepgram request ID from the co
 
 Run `voice-agent tui --verbose` to write TUI connection and server errors to `voice-agent.log` in the current working directory.
 
+Use `--json-log <PATH>` with the CLI or `tui` subcommand to append every sent and received Voice Agent JSON message to the selected file. Each entry starts with a UTC timestamp in `YYYY-MM-DD HH:MM:SS.mmm UTC` 24-hour format, followed by `CLIENT` or `SERVER` and the raw payload. WebSocket binary audio frames are not logged. Since the file contains the raw payloads, it may include credentials or custom headers configured in the Settings message; protect the log file accordingly. See the [manual test plan](MANUAL_TEST_PLAN.md).
+
+In a standard interactive CLI session, press `f` to send `ForceEndTurn`; this requires the Deepgram Flux V2 listen configuration (`--listen-model flux-general-en --listen-version v2` or `--listen-model flux-general-multi --listen-version v2`). Received `EndOfTurn` messages are shown with their transcript and trigger at info level. Press `Ctrl+C` to stop the session. These controls are separate from the TUI command palette.
+
+If the Voice Agent server rejects the initial Settings message, the standard CLI prints pretty Settings JSON for inspection with credential values redacted. Interactive terminals get syntax colors; redirected output and `NO_COLOR` stay plain text.
+
+### Acoustic echo cancellation
+
+AEC3 is enabled by default through the optional `aec` Cargo feature. It applies to both the standard CLI and TUI:
+
+```powershell
+cargo run -p voice-agent --
+cargo run -p voice-agent -- --aec-delay-ms 116
+cargo run -p voice-agent -- tui
+```
+
+The AEC build keeps microphone capture active while the agent speaks and uses the samples actually written to the selected speaker device as its render reference. Capture and render are resampled to 48 kHz mono for AEC3; processed microphone audio is sent as 24 kHz mono linear16. When Deepgram reports `UserStartedSpeaking`, queued agent playback is cleared immediately. The initial delay estimate is adaptive unless `--aec-delay-ms` or `AEC_DELAY_MS` sets a value from 0 through 500 ms. AEC builds require `--audio-encoding linear16`; `--audio-sample-rate` still selects the microphone device rate. `--no-mic-mute` defaults to true; pass `--no-mic-mute=false` to mute capture during playback.
+
 User messages, agent messages, and client-side injection/control messages use different colors in the event pane.
 
-The TUI exposes the documented Voice Agent client controls: `UpdateListen`, `UpdateSpeak`, `UpdatePrompt`, `InjectAgentMessage`, `InjectUserMessage`, `ForceEndTurn`, and `AgentKeepAlive`. Actions that accept fields open an input dialog: agent injection asks for the message and `default`/`queue`/`interrupt` behavior, user injection asks for the message, think updates ask for the model, and listen/speak updates use selectors. Force-ending a turn requires Flux STT (V2). See [Deepgram Inputs: Client Messages](https://developers.deepgram.com/docs/voice-agent-inputs). The TTS chooser includes the complete current [Aura-2 catalog](https://developers.deepgram.com/docs/tts-models) and [Flux TTS catalog](https://developers.deepgram.com/docs/flux-tts/voices).
+The TUI exposes the documented Voice Agent client controls: `UpdateListen`, `UpdateSpeak`, `UpdatePrompt`, `UpdateThink`, `UpdateThink_Live`, `InjectAgentMessage`, `InjectUserMessage`, `ForceEndTurn`, and `AgentKeepAlive`. Actions that accept fields open an input dialog: agent injection asks for the message and `default`/`queue`/`interrupt` behavior, user injection asks for the message, think updates ask for the model, and listen/speak updates use selectors. **Adjust Think Live backchannel sensitivity** prompts for a new value and sends the full provider block with other configured settings retained; the TUI waits for the `ThinkLiveUpdated` acknowledgement. **Request dynamic agent filler** sends `InjectAgentMessage` with `is_dynamic: true`. Both require `--think-live`. Force-ending a turn requires Flux STT (V2). See [Deepgram Inputs: Client Messages](https://developers.deepgram.com/docs/voice-agent-inputs). The TTS chooser includes the complete current [Aura-2 catalog](https://developers.deepgram.com/docs/tts-models) and [Flux TTS catalog](https://developers.deepgram.com/docs/flux-tts/voices).
 
 1. **Run the application**:
 
@@ -122,6 +141,7 @@ cargo run
 | `--audio-encoding <ENCODING>` | `linear16` | Microphone encoding for Voice Agent audio input: `linear16`, `linear32`, `mulaw`, or `alaw` |
 | `--audio-sample-rate <HZ>` | OS default | Microphone capture and Voice Agent audio input sample rate; when omitted, uses the operating system's default input rate |
 | `--save-audio <PATH>` | _(none)_ | Save the encoded microphone stream as a raw local file |
+| `--json-log <PATH>` | _(none)_ | Append sent and received Voice Agent JSON messages to a file; binary audio frames are excluded |
 | `--speak-model <MODEL>` | `aura-2-thalia-en` | TTS model for agent voice |
 | `--think-type <TYPE>` | `open_ai` | LLM provider type |
 | `--think-model <MODEL>` | `gpt-4o-mini` | LLM model |
@@ -133,9 +153,18 @@ cargo run
 | `--think-aws-access-key-id <KEY>` | _(none)_ | AWS Bedrock access key ID; also reads `AWS_ACCESS_KEY_ID` |
 | `--think-aws-secret-access-key <KEY>` | _(none)_ | AWS Bedrock secret access key; also reads `AWS_SECRET_ACCESS_KEY` |
 | `--think-aws-session-token <TOKEN>` | _(none)_ | Required for STS credentials; also reads `AWS_SESSION_TOKEN` |
+| `--think-live` | _(off)_ | Enable Deepgram Think Live alongside the configured reasoning LLM |
+| `--think-live-backchannel-sensitivity <0..1>` | Server default | Likelihood of short agent backchannels; `0` disables them |
+| `--think-live-presence-check-max-count <N>` | Server default | Maximum silence prompts; `0` disables presence checks |
+| `--think-live-presence-check-interval-ms <MS>` | Server default | Delay between presence checks, from 1 to 60000 ms |
+| `--think-live-frustration-max-count <N>` | Server default | Frustration events before `escalated` becomes true; `0` disables events |
+| `--think-live-restricted-term <TERM>` | Server default | Term Think Live should not say; repeatable or comma-separated |
+| `--function-initial-agent-filler` | _(off)_ | Enable initial generated filler on the sample functions |
+| `--function-agent-filler-max-count <N>` | _(off)_ | Maximum additional generated fillers on sample functions |
+| `--function-agent-filler-interval-ms <MS>` | Server default | Silence interval between additional fillers (1000–60000 ms when enabled) |
 | `--prompt <TEXT>` | Concise responses | System prompt / instructions for the agent; overrides the default concise-response prompt |
 | `--verbose` | _(off)_ | Print full Settings JSON at startup and the Voice Agent request ID after connecting |
-| `--no-mic-mute` | _(off)_ | Disable mic muting during playback |
+| `--no-mic-mute[=<BOOL>]` | `true` | Keep mic capture live during playback; pass `false` to mute it |
 | `--enable-sample-functions` | _(off)_ | Register sample client-side functions (`get_current_time`, `roll_dice`, `get_weather`) so the agent can call tools mid-conversation |
 
 ## Example Commands
@@ -162,8 +191,42 @@ cargo run -- --speak-model aura-2-apollo-en
 # Set a custom system prompt for the agent
 cargo run -- --prompt "You are a helpful assistant that speaks only in rhymes."
 
-# Keep mic live during playback (e.g., using headphones)
-cargo run -- --no-mic-mute
+# Opt into muting the microphone during playback
+cargo run -- --no-mic-mute=false
+
+# Log Voice Agent JSON messages while audio continues over binary frames
+cargo run -- --json-log voice-agent-messages.log
+
+# Use the same file logging option with the TUI
+cargo run -- tui --json-log voice-agent-messages.log
+```
+
+### Think Live and Function Fillers
+
+Think Live is off by default. Enable it alongside the reasoning LLM to add backchannels, presence checks, and frustration events. Omitted Think Live parameters use server defaults.
+
+```powershell
+cargo run -p voice-agent -- `
+  --think-live `
+  --think-live-backchannel-sensitivity 0.2 `
+  --think-live-presence-check-max-count 2 `
+  --think-live-presence-check-interval-ms 5000 `
+  --think-live-frustration-max-count 2 `
+  --think-live-restricted-term human `
+  --think-live-restricted-term transfer
+```
+
+To exercise generated filler while a sample client-side function runs, enable the sample functions and their filler options. From the TUI command palette, **Request dynamic agent filler** asks Think Live to generate one short line for an application-known wait. The CLI reports `FrustrationDetected` events and shows non-default `conversational_behavior` labels in conversation output.
+
+```powershell
+cargo run -p voice-agent -- `
+  --think-live `
+  --enable-sample-functions `
+  --function-initial-agent-filler `
+  --function-agent-filler-max-count 2 `
+  --function-agent-filler-interval-ms 7000
+
+cargo run -p voice-agent -- tui --think-live
 ```
 
 ### Listen Provider and Audio
@@ -396,9 +459,9 @@ This application uses Deepgram's Voice Agent API. For more information:
 
 ## Current Features
 
-- **Full Audio Playback**: Complete implementation of audio response playback using rodio
-- **Smart Microphone Management**: Automatic microphone disable/enable based on agent speech, with `--no-mic-mute` opt-out
-- **Silent Packet Injection**: Keeps the WebSocket connection alive while mic is muted
+- **Full Audio Playback**: Plays agent audio through the AEC speaker path by default, with a rodio fallback in `--no-default-features` builds
+- **Smart Microphone Management**: Keeps capture live with AEC by default; `--no-mic-mute=false` enables playback muting
+- **Silent Packet Injection**: Keeps the WebSocket connection alive while the microphone is explicitly muted
 - **Real-time Audio Streaming**: Continuous audio capture and streaming to Deepgram
 - **Multiple Message Types**: Handles user transcripts, agent transcripts, thinking status, and audio data
 - **Binary and Text Audio**: Supports both base64-encoded and binary audio responses
