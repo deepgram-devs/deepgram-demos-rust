@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- Added the asynchronous `wait_a_few_seconds` sample function to demonstrate Think Live filler during a three-second wait.
+
 ### Changed
 - Replaced the inverted microphone-muting opt-in with `--mic-mute`; microphone muting remains off by default.
 

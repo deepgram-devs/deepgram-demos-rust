@@ -15,7 +15,7 @@ These checks require a working Deepgram Voice Agent API key, microphone, and spe
 3. Speak for an extended turn and pause. Confirm Think Live backchannels/presence checks play and appear in `ConversationText` with their `conversational_behavior` labels. If frustration is detected, confirm the CLI reports its count and the `escalated` state.
 4. From the TUI, connect with `cargo run -p voice-agent -- tui --think-live --think-live-backchannel-sensitivity 0.2`. Use **Adjust Think Live backchannel sensitivity**, enter a different value, and confirm `UpdateThink_Live` contains the changed sensitivity plus the other configured fields in the JSON log. Confirm the UI reports the `ThinkLiveUpdated` acknowledgement.
 5. Use **Request dynamic agent filler** and confirm the client sends `InjectAgentMessage` with `is_dynamic: true` and no `message` field. Confirm the resulting filler is shown with its behavior label.
-6. Enable sample functions with `--enable-sample-functions --function-initial-agent-filler --function-agent-filler-max-count 2 --function-agent-filler-interval-ms 7000`. Confirm the function definitions contain the configured filler fields and waits are filled while the function call is pending.
+6. Start with `--think-live --enable-sample-functions --function-initial-agent-filler --function-agent-filler-max-count 2 --function-agent-filler-interval-ms 1000`. Ask the agent to call `wait_a_few_seconds`; confirm filler text arrives during its three-second delay before the function response.
 7. Confirm Think Live settings without `--think-live` fail with a clear validation error, and sample-function filler settings require both `--think-live` and `--enable-sample-functions`.
 
 ## JSON file logging

@@ -20,16 +20,18 @@ This is a Rust application that demonstrates bidirectional conversation using De
 
 ## Function Calling
 
-Pass `--enable-sample-functions` to register three client-side tools in `agent.think.functions`:
+Pass `--enable-sample-functions` to register four client-side tools in `agent.think.functions`:
 
 - `get_current_time` — returns the current UTC time
 - `roll_dice` — rolls a die with an optional `sides` argument (default 6)
 - `get_weather` — returns mock weather data for a given `location`
+- `wait_a_few_seconds` — waits three seconds so you can hear Think Live filler
 
 When the agent emits a `FunctionCallRequest` for one of these, the CLI computes a canned/mock
 result locally and replies with a `FunctionCallResponse` automatically — no server endpoint is
-involved. This is meant for exercising and debugging the function-calling round trip (e.g. with
-different `--think-type` providers), not as a real weather/time/dice integration.
+involved. The `wait_a_few_seconds` sample pauses asynchronously so incoming Think Live filler
+messages can still be received. These tools are for exercising and debugging function calling,
+not real integrations.
 
 ```bash
 cargo run -- --enable-sample-functions --verbose
@@ -165,7 +167,7 @@ cargo run
 | `--prompt <TEXT>` | Concise responses | System prompt / instructions for the agent; overrides the default concise-response prompt |
 | `--verbose` | _(off)_ | Print full Settings JSON at startup and the Voice Agent request ID after connecting |
 | `--mic-mute` | _(off)_ | Mute microphone capture during agent playback; it resumes after 600 ms of silence |
-| `--enable-sample-functions` | _(off)_ | Register sample client-side functions (`get_current_time`, `roll_dice`, `get_weather`) so the agent can call tools mid-conversation |
+| `--enable-sample-functions` | _(off)_ | Register sample client-side functions, including `wait_a_few_seconds` for filler testing |
 
 ## Example Commands
 
@@ -216,7 +218,7 @@ cargo run -p voice-agent -- `
   --think-live-restricted-term transfer
 ```
 
-To exercise generated filler while a sample client-side function runs, enable the sample functions and their filler options. From the TUI command palette, **Request dynamic agent filler** asks Think Live to generate one short line for an application-known wait. The CLI reports `FrustrationDetected` events and shows non-default `conversational_behavior` labels in conversation output.
+To hear generated filler while a sample client-side function runs, enable the sample functions and their filler options, then ask the agent to call `wait_a_few_seconds`. It waits asynchronously for three seconds, leaving time for Think Live messages to arrive. From the TUI command palette, **Request dynamic agent filler** asks Think Live to generate one short line for an application-known wait. The CLI reports `FrustrationDetected` events and shows non-default `conversational_behavior` labels in conversation output.
 
 ```powershell
 cargo run -p voice-agent -- `
@@ -224,7 +226,8 @@ cargo run -p voice-agent -- `
   --enable-sample-functions `
   --function-initial-agent-filler `
   --function-agent-filler-max-count 2 `
-  --function-agent-filler-interval-ms 7000
+  --function-agent-filler-interval-ms 1000 `
+  --verbose
 
 cargo run -p voice-agent -- tui --think-live
 ```

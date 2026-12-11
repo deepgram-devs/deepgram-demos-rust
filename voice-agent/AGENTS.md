@@ -52,7 +52,7 @@ Keep this file up-to-date whenever voice-agent functionality or user-facing beha
 - The list of TTS voices can be filtered by the user
 - Think Live must remain optional and, when enabled, configure `agent.think_live.provider` as Deepgram v1 alongside the reasoning LLM, with CLI options for its backchannel, presence-check, frustration, and restricted-term settings.
 - Think Live sessions must show `conversational_behavior` labels, surface `FrustrationDetected` and `ThinkLiveUpdated`, and offer TUI controls to update the full Think Live provider block and request dynamic filler.
-- Sample-function filler settings must serialize as the documented function fields and require both `--think-live` and `--enable-sample-functions`.
+- Sample-function filler settings must serialize as the documented function fields and require both `--think-live` and `--enable-sample-functions`; `wait_a_few_seconds` provides a three-second asynchronous filler demo without blocking incoming server messages.
 
 ## Catalog maintenance
 

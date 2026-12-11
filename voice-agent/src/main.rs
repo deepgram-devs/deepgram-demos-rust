@@ -374,8 +374,8 @@ struct LaunchOptions {
     #[arg(long)]
     mic_mute: bool,
 
-    /// Register a set of sample client-side functions (get_current_time, roll_dice,
-    /// get_weather) so the agent can call tools mid-conversation
+    /// Register sample client-side functions (get_current_time, roll_dice, get_weather,
+    /// wait_a_few_seconds) so the agent can call tools mid-conversation
     #[arg(long)]
     enable_sample_functions: bool,
 }
@@ -482,7 +482,8 @@ struct FunctionDefinition {
 }
 
 /// Sample client-side function definitions used to demonstrate and test
-/// tool-calling. Enabled with `--enable-sample-functions`.
+/// tool-calling. Enabled with `--enable-sample-functions`; the wait function
+/// leaves time for Think Live filler to arrive.
 fn sample_functions(
     initial_agent_filler: bool,
     agent_filler_max_count: Option<u32>,
@@ -535,6 +536,17 @@ fn sample_functions(
             agent_filler_max_count,
             agent_filler_interval_ms,
         },
+        FunctionDefinition {
+            name: "wait_a_few_seconds".to_string(),
+            description: "Wait for three seconds so you can hear Think Live filler".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+            }),
+            initial_agent_filler: initial_agent_filler.then_some(true),
+            agent_filler_max_count,
+            agent_filler_interval_ms,
+        },
     ]
 }
 
@@ -544,7 +556,8 @@ fn sample_functions(
 /// trip, not real integrations: `get_weather` always returns mock data,
 /// `roll_dice` uses the system clock as a source of pseudo-randomness (this
 /// crate has no `rand` dependency), and `get_current_time` has no timezone
-/// support.
+/// support. `wait_a_few_seconds` is handled asynchronously in the response
+/// loop so it does not block incoming server messages.
 fn execute_sample_function(name: &str, arguments_json: &str) -> String {
     let arguments: serde_json::Value =
         serde_json::from_str(arguments_json).unwrap_or(serde_json::Value::Null);
@@ -2271,6 +2284,30 @@ async fn handle_voice_agent_responses(
                                     }
 
                                     info!("🔧 Function call: {}({})", name, arguments);
+                                    if name == "wait_a_few_seconds" {
+                                        let response_tx = function_response_tx.clone();
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(std::time::Duration::from_secs(3))
+                                                .await;
+                                            let function_response = serde_json::json!({
+                                                "type": "FunctionCallResponse",
+                                                "id": id,
+                                                "name": name,
+                                                "content": serde_json::json!({
+                                                    "message": "Finished waiting after three seconds."
+                                                }).to_string(),
+                                            });
+                                            if let Err(error) =
+                                                response_tx.send(function_response.to_string())
+                                            {
+                                                error!(
+                                                    "Failed to queue delayed function response: {}",
+                                                    error
+                                                );
+                                            }
+                                        });
+                                        continue;
+                                    }
                                     let content = execute_sample_function(&name, arguments);
 
                                     let function_response = serde_json::json!({
